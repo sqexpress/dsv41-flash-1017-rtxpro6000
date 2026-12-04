@@ -11,17 +11,18 @@ The upstream recipe also runs on other SM120 cards (RTX 50) from 16 GB to 96 GB;
 
 ## What is in here
 
-SGLang is the public commit `a9a27e92` plus eight patches.
+SGLang is the public commit `a9a27e92` plus nine patches.
 Six of them change the model's own files: `deepseek_v4.py`, its attention kernels and its KV pool.
 The seventh, `07-tool-name-sanitize`, changes the OpenAI serving adapter.
 The eighth, `08-mm-token-scoped-kv-cache`, changes how the scheduler files prompts with images in the prefix cache.
-They are the two exceptions to that rule ([docs/patches.md](docs/patches.md)).
+The ninth, `09-anthropic-output-format-not-strict`, changes the Anthropic messages adapter.
+They are the three exceptions to that rule ([docs/patches.md](docs/patches.md)).
 Nothing else in SGLang is patched.
 Everything else that the launch needs comes from Yuzuri's hooks at startup and one patch of `patches/yuzuri/`.
 
 | piece | where it comes from |
 |---|---|
-| SGLang | main at `a9a27e92`, with `patches/sglang-v41/` (seven patches) |
+| SGLang | main at `a9a27e92`, with `patches/sglang-v41/` (nine patches) |
 | kt-kernel | KTransformers `ca198c5`, with `patches/kt-*.patch` |
 | Yuzuri | a pinned commit of [05yuki/yuzuri](https://github.com/05yuki/yuzuri), fetched by `setup.sh` with `patches/yuzuri/` |
 | engram row store | `engram-adapter/`, built by `setup.sh` |
