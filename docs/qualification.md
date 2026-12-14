@@ -49,6 +49,7 @@ The served model is scored against the checkpoint's own reference implementation
 - The pieces come from two public-domain texts in `tools/nll-text/`, one Japanese and one English.
 - `tools/nll-ref-1017.json` holds the reference's scores on an RTX 5070 Ti; its mean is 0.7185.
 - `QUALIFY_REF=<file>` compares against a reference run on this machine instead.
+- `tools/nll-ref-1214.json` is DeepSeek-V4.1-Flash-1214's, run on an RTX PRO 6000 (mean 0.6949): serve 1214 with `QUALIFY_REF=tools/nll-ref-1214.json`, since 1017's reference does not apply to 1214's weights ([report](../reports/2026-12-14-rtx-pro-6000-1214.md)).
 - Launches of one build differ by about 0.002.
 - The texts are well known, so the model predicts them closely and the NLL is low.
 - The NLL compares the two implementations on the same tokens; it does not measure the model.

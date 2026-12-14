@@ -2,6 +2,7 @@
 
 This fork runs [deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) on one machine that meets its requirement: **512 GB of RAM and one NVIDIA RTX PRO 6000 Blackwell Workstation Edition (96 GB)**, with a 32-core Xeon 6.
 The upstream recipe also runs on other SM120 cards (RTX 50) from 16 GB to 96 GB; the measurements of two RTX 5070 Ti 16 GB cards are kept below for comparison.
+[DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) (2026-12-14: new weights, the same architecture, tokenizer and prompt format) runs on it with no change, `MODEL=<1214 dir> ./serve.sh`, at 1017's speed ([1214](#deepseek-v41-flash-1214)).
 
 - The 384 routed experts a layer run on the CPU in the checkpoint's MXFP4, through [KTransformers](https://github.com/kvcache-ai/ktransformers)' kt-kernel.
 - Attention, the hottest experts and the prefill run on the GPUs, through [SGLang](https://github.com/sgl-project/sglang).
@@ -183,6 +184,26 @@ The report of the run is [reports/2026-12-01-rtx-pro-6000.md](reports/2026-12-01
 - The 35,000-token correct-path pair is new data; the deployment's 3,380 / 5,234 were taken before the fix below, on the replay this repository now turns off.
 - The KV pool is as long as the context whatever the card, so what a 96 GB card has over that is free pages, and free pages are what hot experts are lent: 4,745 slots against the 893 of two 16 GB cards.
 - The card shows full by design, as the two-card runs did, at 0.87 GiB free at one point; the margin below is what keeps a chunk from asking for the rest of it.
+
+### DeepSeek-V4.1-Flash-1214
+
+The same 96 GB host on 2026-12-14, the same build (`9f0f432`), 1214 and then 1017 in the same hour, with MTP on (`DSV41_MTP=3`) and one request at a time.
+The report is [reports/2026-12-14-rtx-pro-6000-1214.md](reports/2026-12-14-rtx-pro-6000-1214.md).
+
+| | 1214 | 1017 |
+|---|---|---|
+| decode, Japanese prose, median of four prompts | 65.6 tok/s | 63.4 tok/s |
+| decode, the other texts | 57.4 to 86.6 tok/s | 57.6 to 88.6 tok/s |
+| prefill, 35,000 tokens, twice | 2,406 / 2,603 tok/s | 2,335 / 2,570 tok/s |
+| server up after | 183 s | 186 s |
+| NLL, served minus its own reference | −0.0048 | +0.0009 (12-01) |
+| OK probes · tool calls · prefix cache · first token | 12/12 · 4/4 · 12/12 · 10/10 | as in the table above |
+| parallel tool calls, 4 in one turn, Anthropic and OpenAI, plain and streamed | 6 of 6 | 6 of 6 |
+
+- Only the weights changed: config, tokenizer and `inference/` are byte-identical to 1017's, and every tensor keeps its name, dtype and shape.
+- What is per checkpoint (the Engram manifest, Yuzuri's prefill-plan hints) is keyed by the checkpoint directory's name; `serve.sh` makes the manifest when missing.
+- The NLL check needs 1214's own reference: `QUALIFY_REF=tools/nll-ref-1214.json tools/qualify.sh`.
+- Math, JSON and code ran 3 to 11 percent lower on 1214 in one request each at temperature 1.0, within run-to-run noise until repeated.
 
 ### Long prompts
 
