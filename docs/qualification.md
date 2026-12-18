@@ -38,7 +38,7 @@ The NLL is read with prompt logprobs, so it scored a model whose replies made no
 Replies to fresh prompts of about 1,000 tokens or more could start mid-word, in another language, or on another topic.
 `tools/first-token-check.py` sends ten fresh prompts, from under the length where the replay begins to matter to about 35,000 tokens, both ways, and compares the first token of each reply, allowing a near tie between two openings.
 The deployment's own sweep of this failure (chat requests that must come back `OK`, nine prompt lengths, four each) scored 0 of 32 at prompts of 1,000 tokens and longer before the fix and 36 of 36 across all nine after.
-`serve.sh` starts with the replay off, and this check is what notices if that default is ever lost, to `DSV41_BOUNDED_REPLAY=1` or to an upstream change ([README](../README.md#the-replay-bug-of-2026-12-01)).
+The cause was not the replay but the b12x GEMM in the lend window (05yuki/yuzuri#1, fixed in the pinned Yuzuri), and `serve.sh` runs with the replay on again since 2026-12-18; this check is what notices if the late layers' tail ever goes wrong again ([README](../README.md#the-replay-bug-of-2026-12-01)).
 
 ## The NLL
 

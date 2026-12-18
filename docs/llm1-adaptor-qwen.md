@@ -14,7 +14,7 @@ Stages A, B and C are safe against live traffic; everything from D on needs the 
 
 What the fork changes, and therefore what this plan proves:
 
-1. serve.sh launches with SGLang's decoder SWA bounded replay off (the long-context fix; `DSV41_BOUNDED_REPLAY=1` restores it).
+1. serve.sh launched with SGLang's decoder SWA bounded replay off (the 12-01 long-context fix; since 12-18 it is on again, `DSV41_BOUNDED_REPLAY=0` turns it off; see the README).
 2. Yuzuri carries `patches/yuzuri/01-prefill-plan-margin.patch`: plan margin 6144 MiB, chunk ceiling `DSV41_MAX_CHUNK` capped at 32,768 (serve.sh exports it).
 3. serve.sh exports `KT_MXFP4_BACKEND=avx2`: only the patched AVX2 experts carry the streamed prefill. Without
    `patches/kt-kernel-backend-by-launch.patch` this CPU picks AMX on its own and the launch dies at the load.
@@ -82,7 +82,7 @@ Watch `logs/DeepSeek-V4.1-Flash-1017/current/server.log`. Expect, in order:
 
 - `profile auto` and the plan line: `tp 1`, `threads 30 on nodes [0]`, `context 1048576 (pool = context)`,
   `KV fp8`, `static 1.0 of the card`; a chunk ceiling of 32768, not the ~309,248 an uncapped 96 GB card measures.
-- the `server_args` dump: `enable_decoder_swa_bounded_replay: False`, `chunked_prefill_size: 32768`,
+- the `server_args` dump: `enable_decoder_swa_bounded_replay: True` (False before 12-18), `chunked_prefill_size: 32768`,
   `kt_cpuinfer: 30`, `mem_fraction_static: 1.0`, `hicache_ratio: 2.0`.
   A `True` here means the fix did not reach the launch: stop and find out why before timing anything.
 - warm (caches kept) up after about 172 s; the first launch ever about 549 s; the log line with
@@ -121,10 +121,8 @@ no GPU wedge, the kernel log clean; the prompt answers sensibly the first time a
 The old crash needed one chunk above ~78K; with the cap, these arrive as three or five chunks —
 `grep -a 'kt-prefill-plan\] [0-9]' server.log` shows chunks of at most 32,768.
 
-To show the fix is the load-bearing part (optional, but do it once): restart with
-`DSV41_BOUNDED_REPLAY=1` and repeat the OK probe.
-On this stack it must now fail in the documented way (wrong first token at ≥ about 1K tokens, while logprob
-requests stay right). Turn the switch back off; never leave the box on it.
+(Superseded 12-18: the failure came from b12x in the lend window, 05yuki/yuzuri#1, fixed in the pinned
+Yuzuri; with the replay on, the OK probe and the first-token check pass, so the replay is the default again.)
 
 ## Stage F. Numbers, so the reports are honest
 
@@ -166,7 +164,7 @@ the qualify version of the same facts.
 | symptom | meaning |
 |---|---|
 | crash at the expert load, `expert_arena_infos` or AMX in the message | a tree without `patches/kt-kernel-backend-by-launch.patch`, or `KT_MXFP4_BACKEND=amx` forced past the gate: the load says what the named class lacks |
-| garbled fresh prompts ≥ about 1K tokens | the replay is on: the server_args dump shows `enable_decoder_swa_bounded_replay: True` — find who set it, and whether `serve.sh` was bypassed |
+| garbled fresh prompts ≥ about 1K tokens | the late layers' tail is wrong again (05yuki/yuzuri#1 was the 12-01 cause): run `tools/first-token-check.py`; restart with `DSV41_MXFP8_BACKEND=cudnn`, or `DSV41_BOUNDED_REPLAY=0` |
 | OOM inside one very long prefill | the chunk reached the server uncapped: check the exported `DSV41_MAX_CHUNK` and that the Yuzuri patch was applied (marker file) |
 | GPU wedged at 100 %, reboot only | a big single chunk on a box without the HMM switch: Stage B's UVM state was `N` and the cap failed — record both, and report |
 | 400 on a tool name with a colon | the 07 patch is not on the served tree (a stale checkout, or a fork without it) |
@@ -176,7 +174,7 @@ the qualify version of the same facts.
 
 The gate: restart it after the window and it manages engines as before.
 The fork: every Stage D behaviour is a serve.sh default with its variable
-(`DSV41_BOUNDED_REPLAY=1`, `DSV41_MAX_CHUNK=0`, `KT_MXFP4_BACKEND=amx` — the last refused at the load on this
+(`DSV41_BOUNDED_REPLAY=0`, `DSV41_MAX_CHUNK=0`, `KT_MXFP4_BACKEND=amx` — the last refused at the load on this
 stack, not a way back) or `YUZURI_WITHOUT=hot-lend,prefill-lend` for the VRAM side; the host settings undo per
 the block at the head of `tools/host-prep.sh`.
 `git checkout main && ./setup.sh` returns the box to the un-forked recipe; Stage D then behaves as the 16 GB cards

@@ -220,14 +220,18 @@ No prompt shares a prefix with the one before it.
 ### The replay bug of 2026-12-01
 
 On the 96 GB host, every fresh prompt of about 1,000 tokens or more could start its reply mid-word, in another language, or on another topic.
-SGLang's decoder SWA bounded replay is on by default for supported configurations; on this stack it left the last token's state wrong, because the late layers run over the tail of a streamed prefill rather than over every row.
-SGLang's own help says the replay is not numerically equivalent to full prefill.
-Nothing checked it, and the reason is that the KV was right: the NLL request reads prompt logprobs, which makes SGLang run every row, and the other checks use short prompts or read no text at all.
-`serve.sh` now passes `--no-enable-decoder-swa-bounded-replay`; `DSV41_BOUNDED_REPLAY=1` brings the replay back.
-The path that answers the prompt as sent costs about 35 percent of a long prefill: 16,000 tokens at about 2,480 tok/s against about 3,800 tok/s with the replay, and 35,000 tokens at 2,508 / 2,561 tok/s in the fork's own run.
-Decode is unaffected, and a replay that works with this stack would recover the speed.
+SGLang's decoder SWA bounded replay (its default) runs layers 20-39 over the last 128 rows of each prefill only, and the failures came only with it on, so the fork turned it off on 2026-12-01.
+The replay was not the cause.
+Inside a prefill lend window the 128-row tail's block-FP8 GEMMs went to FlashInfer's b12x kernel, whose cached alpha tensor had been made in the lend's scratch and read 0 after the first window, so attention and the shared expert of every late layer returned zeros ([05yuki/yuzuri#1](https://github.com/05yuki/yuzuri/issues/1)).
+Yuzuri `8fcb8df` fixed it, and the pinned `930785f` includes that commit.
+Nothing caught it, because the KV was right: the NLL request reads prompt logprobs, which makes SGLang run every row, and the other checks use short prompts or read no text at all.
+
+Since 2026-12-18 the replay is on again by default; `DSV41_BOUNDED_REPLAY=0` turns it off, and `DSV41_MXFP8_BACKEND=cudnn` moves those GEMMs off b12x (the issue's workaround).
+On this build, with DeepSeek-V4.1-Flash-1214 (abliterated) served under the gate's launch, the replay passed the first-token check (10/10), the sweep below (36/36), the prefix battery to 130,000 tokens, image turns, tool calls, and a concurrent run: 4 fresh needle prompts of 8K-66K tokens sent together, then 2 fresh 30K prompts arriving during 2 decodes.
+Prefill is 54-59 percent faster with it: 16,000 tokens at 3,571 against 2,320 tok/s, 35,000 tokens at 4,099 against 2,584 tok/s, and a fresh 130,000-token prompt in 22.2 s against 37.7 s.
+Decode is unaffected.
 The check that catches it is now part of `tools/qualify.sh`: `tools/first-token-check.py` asks the same fresh prompt both ways and compares the first tokens, ten pairs to about 35,000 tokens.
-The deployment's own sweep of this failure (chat requests that must come back `OK`, nine prompt lengths, four each) scored 0 of 32 at prompts of 1,000 tokens and longer before the fix, and 36 of 36 across all nine after.
+The deployment's own sweep of this failure (chat requests that must come back `OK`, nine prompt lengths, four each) scored 0 of 32 at prompts of 1,000 tokens and longer on the 12-01 build with the replay on, 36 of 36 across all nine with it off, and 36 of 36 with it on again after the Yuzuri fix.
 What the same host needed beside the replay ships here too: prefill chunks capped at `DSV41_MAX_CHUNK` rows, after one 120,832-row chunk hung the NVIDIA driver; the prefill plan's free-memory margin raised from 128 to 6,144 MiB, after one 78,848-row chunk OOMed the card twice; the UVM HMM switch above; and kt-kernel's AVX2 experts by default.
 
 ### Prefill and the drive

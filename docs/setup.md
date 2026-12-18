@@ -77,7 +77,7 @@ Yuzuri reads the checkpoint and the machine and plans the launch (`third_party/y
 - The switches of the SGLang patches ([patches.md](patches.md)).
 - The engram tables, read from the checkpoint shards on disk (`engram-adapter/`).
 - The attention fallback's settings on SM89 ([sm89.md](sm89.md)).
-- `--no-enable-decoder-swa-bounded-replay`, so that a long prompt's reply is the one the whole prefill was computed for.
+- SGLang's decoder SWA bounded replay left on (`DSV41_BOUNDED_REPLAY=0` passes `--no-enable-decoder-swa-bounded-replay`).
 - `KT_MXFP4_BACKEND=avx2`, the CPU expert kernels that carry the streamed prefill.
 - `DSV41_MAX_CHUNK=32768`, with the plan margin of `patches/yuzuri/` behind it ([patches.md](patches.md)).
 - `DSV41_MTP=3`, the checkpoint's DSpark head: three tokens drafted and verified a step; `0` turns it off, and `swa-lend` is left off while it is on ([README](../README.md#one-card-of-96-gb)).
@@ -110,7 +110,8 @@ On the test machine later launches were up after 198 s on two GPUs ([README](../
 | `DSV41_HICACHE_RATIO` | 2 | The host copy's size, in GPU pools. |
 | `DSV41_ENGRAM_DIR` | `state/engram-<model>` | Where the engram manifest is. |
 | `DSV41_CACHE_GIB` | 8 | The RAM cache of engram rows. |
-| `DSV41_BOUNDED_REPLAY` | 0 | 1 returns SGLang's decoder SWA bounded replay, which answers a long prompt off a tail of its prefill ([README](../README.md#the-replay-bug-of-2026-12-01)). |
+| `DSV41_BOUNDED_REPLAY` | 1 | 0 turns off SGLang's decoder SWA bounded replay, which runs layers 20-39 over each prefill's last 128 rows; off is about 35 % slower on long prompts ([README](../README.md#the-replay-bug-of-2026-12-01)). |
+| `DSV41_MXFP8_BACKEND` | unset | `cudnn` runs the in-window block-FP8 prefill GEMMs on cuDNN instead of b12x (exports `SGLANG_FP8_PREFILL_MXFP8_BACKEND`; the workaround of 05yuki/yuzuri#1). |
 | `DSV41_MAX_CHUNK` | 32,768 | The most rows of one prefill chunk; `0` is no cap ([patches.md](patches.md)). |
 | `KT_MXFP4_BACKEND` | avx2 | kt-kernel's MXFP4 CPU kernels. An AMX CPU would pick its own class, which has no streamed prefill; `patches/kt-kernel-backend-by-launch.patch` falls to a class that carries it, and `=amx` names the other by hand, which this stack refuses at the load. |
 | `DSV41_MTP` | 3 | DSpark's block size; `0` turns MTP off. With it on, `swa-lend` is left off: both together crash the warmup's second prefill ([report](../reports/2026-12-01-rtx-pro-6000.md)). |
