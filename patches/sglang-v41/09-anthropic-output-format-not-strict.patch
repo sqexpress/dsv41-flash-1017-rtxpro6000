@@ -1,0 +1,20 @@
+--- a/python/sglang/srt/entrypoints/anthropic/serving.py
++++ b/python/sglang/srt/entrypoints/anthropic/serving.py
+@@ -609,12 +609,16 @@ class AnthropicServing:
+         if anthropic_request.output_config is not None:
+             oc = anthropic_request.output_config
+             if oc.format is not None:
++                # local (2026-12-04): no `strict`. Anthropic's format has none,
++                # and its schemas may leave properties optional; OpenAI's strict
++                # mode, which a renderer such as deepseek_recipe enforces, needs
++                # every property required, so the request was answered with a
++                # 400. Left unset, the schema still constrains the output.
+                 chat_request.response_format = ResponseFormat(
+                     type="json_schema",
+                     json_schema={
+                         "name": "response",
+                         "schema": oc.format.schema_,
+-                        "strict": True,
+                     },
+                 )
+             if oc.effort is not None:

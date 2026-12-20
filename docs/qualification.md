@@ -38,7 +38,7 @@ The NLL is read with prompt logprobs, so it scored a model whose replies made no
 Replies to fresh prompts of about 1,000 tokens or more could start mid-word, in another language, or on another topic.
 `tools/first-token-check.py` sends ten fresh prompts, from under the length where the replay begins to matter to about 35,000 tokens, both ways, and compares the first token of each reply, allowing a near tie between two openings.
 The deployment's own sweep of this failure (chat requests that must come back `OK`, nine prompt lengths, four each) scored 0 of 32 at prompts of 1,000 tokens and longer before the fix and 36 of 36 across all nine after.
-`serve.sh` starts with the replay off, and this check is what notices if that default is ever lost, to `DSV41_BOUNDED_REPLAY=1` or to an upstream change ([README](../README.md#the-replay-bug-of-2026-12-01)).
+The cause was not the replay but the b12x GEMM in the lend window (05yuki/yuzuri#1, fixed in the pinned Yuzuri), and `serve.sh` runs with the replay on again since 2026-12-18; this check is what notices if the late layers' tail ever goes wrong again ([README](../README.md#the-replay-bug-of-2026-12-01)).
 
 ## The NLL
 
@@ -49,6 +49,7 @@ The served model is scored against the checkpoint's own reference implementation
 - The pieces come from two public-domain texts in `tools/nll-text/`, one Japanese and one English.
 - `tools/nll-ref-1017.json` holds the reference's scores on an RTX 5070 Ti; its mean is 0.7185.
 - `QUALIFY_REF=<file>` compares against a reference run on this machine instead.
+- `tools/nll-ref-1214.json` is DeepSeek-V4.1-Flash-1214's, run on an RTX PRO 6000 (mean 0.6949): serve 1214 with `QUALIFY_REF=tools/nll-ref-1214.json`, since 1017's reference does not apply to 1214's weights ([report](../reports/2026-12-14-rtx-pro-6000-1214.md)).
 - Launches of one build differ by about 0.002.
 - The texts are well known, so the model predicts them closely and the NLL is low.
 - The NLL compares the two implementations on the same tokens; it does not measure the model.

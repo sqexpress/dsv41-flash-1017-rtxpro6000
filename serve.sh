@@ -179,12 +179,16 @@ fi
 [[ -n "${YUZURI_WITHOUT:-}" ]] && args+=(--without "$YUZURI_WITHOUT")
 [[ -n "${SGLANG_API_KEY:-}" ]] && args+=(--server-arg="--api-key $SGLANG_API_KEY")
 [[ -n "${SGLANG_EXTRA_ARGS:-}" ]] && args+=(--server-arg="$SGLANG_EXTRA_ARGS")
-# the decoder's SWA bounded replay stays off (DSV41_BOUNDED_REPLAY=1 turns it back on). With it on, SGLang's own
-# default, the late layers run only a tail of each prompt, and on this stack the last token's state came out wrong
-# for every fresh prompt of about 1K tokens or more (the streamed prefill path): replies started mid-word, in
-# another language or on another topic. The KV is right, so a request that reads the last prompt logprob, which
-# computes every row, answers right and the NLL check passes. Off costs about 35 % of long-prompt prefill speed.
-[[ "${DSV41_BOUNDED_REPLAY:-0}" != "1" ]] && args+=(--server-arg="--no-enable-decoder-swa-bounded-replay")
+# SGLang's decoder SWA bounded replay (its default): layers 20-39 run over each extend's last 128 rows only.
+# DSV41_BOUNDED_REPLAY=0 turns it off (about 35 % slower long-prompt prefill). The wrong first tokens of 2026-12-01
+# (Yuzuri c1774a3) were not the replay: inside a prefill lend window the 128-row tail's block-FP8 GEMMs took
+# FlashInfer's b12x, whose cached alpha tensor had been made in the lend's scratch and read 0 after the first
+# window, so attention and the shared expert of every late layer returned zeros (05yuki/yuzuri#1, fixed in
+# Yuzuri 8fcb8df, part of the pinned 930785f). tools/first-token-check.py tests exactly this path.
+[[ "${DSV41_BOUNDED_REPLAY:-1}" != "1" ]] && args+=(--server-arg="--no-enable-decoder-swa-bounded-replay")
+# DSV41_MXFP8_BACKEND=cudnn: every in-window block-FP8 prefill GEMM on cuDNN instead of b12x below 1,024 rows (the
+# issue's workaround, no prefill cost measured there; also sidesteps flashinfer-ai/flashinfer#7675 on SM120)
+[[ -n "${DSV41_MXFP8_BACKEND:-}" ]] && export SGLANG_FP8_PREFILL_MXFP8_BACKEND="$DSV41_MXFP8_BACKEND"
 # The scheduler waits on its request socket while it has nothing to do (DSV41_SLEEP_ON_IDLE=0: SGLang's default,
 # a loop that polls about 7,000 times a second and holds a core at 100 %; with the wait, 3 loops a second). A request
 # wakes the wait at once. SGLANG_EMPTY_CACHE_INTERVAL stays unset, so idle frees no GPU memory (the hot lend keeps its

@@ -1,0 +1,901 @@
+diff --git a/kt-kernel/operators/avx2/mxfp4-avx512.hpp b/kt-kernel/operators/avx2/mxfp4-avx512.hpp
+new file mode 100644
+index 0000000..f26b14c
+--- /dev/null
++++ b/kt-kernel/operators/avx2/mxfp4-avx512.hpp
+@@ -0,0 +1,841 @@
++// AVX-512 (BF16 dot product) twin of the recipe's AVX2 MXFP4 decode loops.
++// Header included at the end of the avx2 namespace section of mxfp4-moe.hpp.
++//
++// Weights keep the nibble-row layout of GemmKernelAVX2MXFP4:
++//   packed[j] = {lo nibble = column 2j, hi nibble = column 2j+1},
++//   group 32 = 16 bytes, a pair of groups = 32 bytes = 64 values.
++// A pair is decoded with vpmovzxbw + two vpermw lookups into BF16, multiplied by
++// the even/odd split of the BF16 activation row with two vdpbf16ps, and folded
++// with the pair's two E8M0-derived scales (lanes 0-7 group 2p, lanes 8-15 group
++// 2p+1).  Every row goes through the same per-pair step in the m = 1 loop and
++// the m >= 2 kernel, so a row's output is bit-identical whatever else shares
++// its call.
++#ifndef CPUINFER_OPERATOR_AVX2_MXFP4_AVX512_H
++#define CPUINFER_OPERATOR_AVX2_MXFP4_AVX512_H
++
++#include <immintrin.h>
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++
++#define KT512 __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,avx512bf16")))
++
++namespace avx2::k512 {
++
++// KT_MXFP4_AVX512=auto|0|1, read once. auto uses AVX-512 BF16 when the CPU has it.
++inline bool enabled() {
++  static const bool on = [] {
++    const char* e = std::getenv("KT_MXFP4_AVX512");
++    if (e && e[0] && std::strcmp(e, "auto") != 0) {
++      if (std::strcmp(e, "0") == 0) return false;
++      if (std::strcmp(e, "1") == 0) return true;
++    }
++    __builtin_cpu_init();
++    return __builtin_cpu_supports("avx512bf16") != 0;
++  }();
++  return on;
++}
++
++// Rows per call kept on the AVX-512 path. The decode workloads are 1-16 tokens; bigger
++// prefill blocks keep the AVX2 path, whose activation copy is pre-permuted once by from_mat.
++static constexpr int kMaxRows = 16;
++
++// E2M1 nibble -> BF16 bits. Same values as fp4_bf16_lo/hi in GemmKernelAVX2MXFP4.
++alignas(64) static constexpr uint16_t kE2M1Bf16[32] = {
++    0x0000, 0x3F00, 0x3F80, 0x3FC0, 0x4000, 0x4040, 0x4080, 0x40C0,  // +0 .5 1 1.5 2 3 4 6
++    0x8000, 0xBF00, 0xBF80, 0xBFC0, 0xC000, 0xC040, 0xC080, 0xC0C0,  // -0 -.5 -1 -1.5 -2 -3 -4 -6
++    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
++alignas(64) static constexpr float kE2M1F32[16] = {
++    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
++    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
++
++// --- activations: BF16 row -> per pair [A_lo(32 words) | A_hi(32 words)] -----
++// A_lo word k = column 64p + 2k (even columns), A_hi word k = 64p + 2k + 1.
++KT512 inline void split_row(const ggml_bf16_t* a, uint16_t* out, int k) {
++  const __m512i ev = _mm512_set_epi16(62, 60, 58, 56, 54, 52, 50, 48, 46, 44, 42, 40, 38, 36, 34, 32,
++                                       30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0);
++  const __m512i od = _mm512_add_epi16(ev, _mm512_set1_epi16(1));
++  for (int p = 0; p < k / 64; p++) {
++    const __m512i x0 = _mm512_loadu_si512((const void*)(a + 64 * p));
++    const __m512i x1 = _mm512_loadu_si512((const void*)(a + 64 * p + 32));
++    _mm512_storeu_si512((void*)(out + 64 * p), _mm512_permutex2var_epi16(x0, ev, x1));
++    _mm512_storeu_si512((void*)(out + 64 * p + 32), _mm512_permutex2var_epi16(x0, od, x1));
++  }
++}
++
++KT512 inline void split_rows(const ggml_bf16_t* a, int a_stride, int m, int k, uint16_t* out) {
++  for (int mi = 0; mi < m; mi++) split_row(a + (size_t)mi * a_stride, out + (size_t)mi * k, k);
++}
++
++// --- weights -----------------------------------------------------------------
++// 32 bytes = one group pair: word i = byte i -> wl word i = column 2i,
++// wh word i = column 2i+1 (relative to the pair's 64 columns).
++KT512 inline void decode_pair(const uint8_t* src, __m512i lut, __m512i& wl, __m512i& wh) {
++  const __m512i w16 = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)src));
++  wl = _mm512_permutexvar_epi16(_mm512_and_si512(w16, _mm512_set1_epi16(0x000F)), lut);
++  wh = _mm512_permutexvar_epi16(_mm512_srli_epi16(w16, 4), lut);
++}
++
++// Same decode with the pair's folded-scale LUT selected per pair. The LUT's second
++// 16 words are the second group's values; himask sets bit 4 of the index for
++// words 16-31 so vpermw reads that half.
++KT512 inline void decode_pair_sw(const uint8_t* src, __m512i lutp, __m512i himask, __m512i& wl, __m512i& wh) {
++  const __m512i w16 = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)src));
++  const __m512i idx_lo = _mm512_ternarylogic_epi32(w16, _mm512_set1_epi16(0x000F), himask, 0xEA);
++  const __m512i idx_hi = _mm512_or_si512(_mm512_srli_epi16(w16, 4), himask);
++  wl = _mm512_permutexvar_epi16(idx_lo, lutp);
++  wh = _mm512_permutexvar_epi16(idx_hi, lutp);
++}
++
++// --- scales: one [s(2p) x8 | s(2p+1) x8] vector a pair -----------------------
++// code2: a matrix has at most four scales, so a pair has 16 combinations. The 1 KiB
++// table, built once per call, turns the scale into one aligned load indexed by 4 bits.
++struct Sv2 {
++  alignas(64) float v[16][16];
++};
++
++KT512 inline void make_sv2(const float lut2[4], Sv2& t) {
++  for (int c = 0; c < 16; c++)
++    for (int l = 0; l < 16; l++) t.v[c][l] = lut2[l < 8 ? (c & 3) : (c >> 2)];
++}
++
++KT512 inline __m512 sv_code2(const Sv2& t, const uint8_t* c2row, int p) {
++  return _mm512_load_ps(t.v[(c2row[p >> 1] >> ((p & 1) * 4)) & 15]);
++}
++
++KT512 inline __m512 sv_pair(const float* s0, const float* s1) {
++  return _mm512_mask_blend_ps(0xFF00, _mm512_set1_ps(*s0), _mm512_set1_ps(*s1));
++}
++
++// Folded-scale code2 table: for each of the 16 scale-code combinations, 32 BF16 words
++// holding E2M1(code) * lut2[group]: words 0-15 group 2p, words 16-31 group 2p+1.
++// vpermw with a 5-bit index selects the right half for the high group, so the dot
++// product accumulates directly into the row accumulator (no per-row scale FMA).
++// make_sw2 returns false when a product is not an exact normal/zero BF16 (inf, NaN,
++// overflow or a BF16 denormal), in which case the caller uses the Sv2 path.
++struct Sw2 {
++  alignas(64) uint16_t v[16][32];
++};
++
++KT512 inline bool make_sw2(const float lut2[4], Sw2& t) {
++  const __m512 ev = _mm512_load_ps(kE2M1F32);
++  __m256i b4[4];
++  for (int k = 0; k < 4; k++) {
++    const __m512 pv = _mm512_mul_ps(ev, _mm512_set1_ps(lut2[k]));
++    b4[k] = (__m256i)_mm512_cvtneps_pbh(pv);
++  }
++  uint16_t w[4][16];
++  for (int k = 0; k < 4; k++) _mm256_storeu_si256((__m256i*)w[k], b4[k]);
++  for (int k = 0; k < 4; k++) {
++    for (int c = 0; c < 16; c++) {
++      const float p = kE2M1F32[c] * lut2[k];
++      uint32_t u;
++      std::memcpy(&u, &p, 4);
++      if ((u & 0x7f800000u) == 0x7f800000u) return false;  // Inf / NaN
++      if (u != ((uint32_t)w[k][c] << 16)) return false;    // not exact in BF16
++      const uint16_t b = w[k][c];
++      if ((b & 0x7F80u) == 0 && (b & 0x007Fu) != 0) return false;  // BF16 denormal (DAZ)
++    }
++  }
++  for (int c = 0; c < 16; c++) {
++    _mm256_store_si256((__m256i*)t.v[c], b4[c & 3]);
++    _mm256_store_si256((__m256i*)(t.v[c] + 16), b4[c >> 2]);
++  }
++  return true;
++}
++
++// Folded-scale code table (code source with E8M0 scale bytes): one 16-word BF16 row per
++// possible scale byte, so a pair's LUT is [row c_even | row c_odd].
++struct CodeT {
++  alignas(64) uint16_t v[256][16];
++};
++
++KT512 inline void make_code_table(CodeT& t) {
++  const __m512 ev = _mm512_load_ps(kE2M1F32);
++  for (int c = 0; c < 256; c++) {
++    const uint32_t u = (uint32_t)c << 23;
++    float sc;
++    std::memcpy(&sc, &u, 4);
++    const __m512 pv = _mm512_mul_ps(ev, _mm512_set1_ps(sc));
++    _mm256_store_si256((__m256i*)t.v[c], (__m256i)_mm512_cvtneps_pbh(pv));
++  }
++}
++
++// E8M0 codes whose product with every E2M1 value is an exact normal/zero BF16: 0 and 2..252.
++KT512 inline bool codes_safe(const uint8_t* codes, int groups) {
++  const __m512i one = _mm512_set1_epi8(1), hi = _mm512_set1_epi8((char)253);
++  int i = 0;
++  for (; i + 64 <= groups; i += 64) {
++    const __m512i v = _mm512_loadu_si512((const void*)(codes + i));
++    if (_mm512_cmpeq_epi8_mask(v, one) | _mm512_cmpge_epu8_mask(v, hi)) return false;
++  }
++  if (i < groups) {
++    const int rem = groups - i;
++    const __mmask64 km = (rem >= 64) ? ~(__mmask64)0 : (((__mmask64)1 << rem) - 1);
++    const __m512i v = _mm512_maskz_loadu_epi8(km, codes + i);
++    if (km & (_mm512_cmpeq_epi8_mask(v, one) | _mm512_cmpge_epu8_mask(v, hi))) return false;
++  }
++  return true;
++}
++
++// Safe range and min/max of the scale bytes of one task's columns.
++KT512 inline bool codes_stats(const uint8_t* codes, int rows, int groups, uint8_t& mn, uint8_t& mx) {
++  const __m512i one = _mm512_set1_epi8(1), hi = _mm512_set1_epi8((char)253);
++  __m512i vmin = _mm512_set1_epi8((char)0xff), vmax = _mm512_setzero_si512();
++  for (int r = 0; r < rows; r++) {
++    const uint8_t* p = codes + (size_t)r * groups;
++    int i = 0;
++    for (; i + 64 <= groups; i += 64) {
++      const __m512i v = _mm512_loadu_si512((const void*)(p + i));
++      if (_mm512_cmpeq_epi8_mask(v, one) | _mm512_cmpge_epu8_mask(v, hi)) return false;
++      vmin = _mm512_min_epu8(vmin, v);
++      vmax = _mm512_max_epu8(vmax, v);
++    }
++    if (i < groups) {
++      const int rem = groups - i;
++      const __mmask64 km = (((__mmask64)1 << rem) - 1);
++      const __m512i v = _mm512_maskz_loadu_epi8(km, p + i);
++      if (km & (_mm512_cmpeq_epi8_mask(v, one) | _mm512_cmpge_epu8_mask(v, hi))) return false;
++      vmin = _mm512_mask_min_epu8(vmin, km, vmin, v);
++      vmax = _mm512_mask_max_epu8(vmax, km, vmax, v);
++    }
++  }
++  alignas(64) uint8_t lo[64], hiout[64];
++  _mm512_store_si512(lo, vmin);
++  _mm512_store_si512(hiout, vmax);
++  uint8_t a = 255, b = 0;
++  for (int i = 0; i < 64; i++) {
++    if (lo[i] < a) a = lo[i];
++    if (hiout[i] > b) b = hiout[i];
++  }
++  mn = a;
++  mx = b;
++  return true;
++}
++
++// --- the per-row step: identical in the 1-row and the small-M kernels -----------------
++#define K512_STEP(tacc, alo, ahi, wl, wh, sv)                                              \
++  do {                                                                                      \
++    __m512 pa_ = _mm512_dpbf16_ps(_mm512_setzero_ps(), (__m512bh)(alo), (__m512bh)(wl));    \
++    pa_ = _mm512_dpbf16_ps(pa_, (__m512bh)(ahi), (__m512bh)(wh));                           \
++    (tacc) = _mm512_fmadd_ps(pa_, (sv), (tacc));                                           \
++  } while (0)
++
++// Folded-scale step: the product chain accumulates straight into the row accumulator.
++#define K512_STEP_FOLD(tacc, alo, ahi, wl, wh)                                             \
++  do {                                                                                     \
++    (tacc) = _mm512_dpbf16_ps((tacc), (__m512bh)(alo), (__m512bh)(wl));                    \
++    (tacc) = _mm512_dpbf16_ps((tacc), (__m512bh)(ahi), (__m512bh)(wh));                    \
++  } while (0)
++
++// Fixed reduction tree (not _mm512_reduce_add_ps: its order is the compiler's).
++KT512 inline float hsum16(__m512 t0, __m512 t1) {
++  __m512 t = _mm512_add_ps(t0, t1);
++  __m256 h = _mm256_add_ps(_mm512_castps512_ps256(t), _mm512_extractf32x8_ps(t, 1));
++  __m128 q = _mm_add_ps(_mm256_castps256_ps128(h), _mm256_extractf128_ps(h, 1));
++  q = _mm_add_ps(q, _mm_movehl_ps(q, q));
++  q = _mm_add_ss(q, _mm_movehdup_ps(q));
++  return _mm_cvtss_f32(q);
++}
++
++// --- per-column scale sources -------------------------------------------------
++struct SvCode2 {
++  const Sv2* t;
++  const uint8_t* c2row;
++  KT512 inline __m512 operator()(int p) const { return sv_code2(*t, c2row, p); }
++};
++struct SvCode {
++  const uint8_t* codes;
++  const float* lut;
++  KT512 inline __m512 operator()(int p) const { return sv_pair(&lut[codes[2 * p]], &lut[codes[2 * p + 1]]); }
++};
++struct SvD {
++  const float* drow;
++  KT512 inline __m512 operator()(int p) const { return sv_pair(&drow[2 * p], &drow[2 * p + 1]); }
++};
++
++struct SrcCode2 {
++  const uint8_t* code2;
++  size_t code2_row;
++  const Sv2* t;
++  KT512 inline SvCode2 operator()(int ni) const { return SvCode2{t, code2 + (size_t)ni * code2_row}; }
++  KT512 inline void prefetch(int ni) const {
++    _mm_prefetch((const char*)(code2 + (size_t)ni * code2_row), _MM_HINT_T0);
++  }
++};
++struct SrcCode {
++  const uint8_t* code;
++  const float* lut;
++  int group_count;
++  KT512 inline SvCode operator()(int ni) const { return SvCode{code + (size_t)ni * group_count, lut}; }
++  KT512 inline void prefetch(int ni) const {
++    const char* r = (const char*)(code + (size_t)ni * group_count);
++    for (int off = 0; off < group_count; off += 64) _mm_prefetch(r + off, _MM_HINT_T0);
++  }
++};
++struct SrcD {
++  const float* d;
++  int group_count;
++  KT512 inline SvD operator()(int ni) const { return SvD{d + (size_t)ni * group_count}; }
++  KT512 inline void prefetch(int) const {}
++};
++
++struct SvCode2Lut {
++  const Sw2* t;
++  const uint8_t* c2row;
++  KT512 inline __m512i operator()(int p) const {
++    return _mm512_load_si512((const void*)t->v[(c2row[p >> 1] >> ((p & 1) * 4)) & 15]);
++  }
++};
++struct SrcCode2Lut {
++  const uint8_t* code2;
++  size_t code2_row;
++  const Sw2* t;
++  KT512 inline SvCode2Lut operator()(int ni) const { return SvCode2Lut{t, code2 + (size_t)ni * code2_row}; }
++  KT512 inline void prefetch(int ni) const {
++    _mm_prefetch((const char*)(code2 + (size_t)ni * code2_row), _MM_HINT_T0);
++  }
++};
++
++KT512 inline __m512i code_pair_lut(const CodeT& t, uint8_t c0, uint8_t c1) {
++  const __m512i lo = _mm512_castsi256_si512(_mm256_load_si256((const __m256i*)t.v[c0]));
++  return _mm512_inserti64x4(lo, _mm256_load_si256((const __m256i*)t.v[c1]), 1);
++}
++struct SvCodeLut {
++  const CodeT* t;
++  const uint8_t* codes;
++  KT512 inline __m512i operator()(int p) const { return code_pair_lut(*t, codes[2 * p], codes[2 * p + 1]); }
++};
++struct SrcCodeLut {
++  const uint8_t* code;
++  int group_count;
++  const CodeT* t;
++  KT512 inline SvCodeLut operator()(int ni) const { return SvCodeLut{t, code + (size_t)ni * group_count}; }
++  KT512 inline void prefetch(int ni) const {
++    const char* r = (const char*)(code + (size_t)ni * group_count);
++    for (int off = 0; off < group_count; off += 64) _mm_prefetch(r + off, _MM_HINT_T0);
++  }
++};
++
++// --- m = 1: one output column -------------------------------------------------
++// t0 takes even pairs and t1 odd pairs: two FMA chains, mirrored in rows_k512.
++template <class SV>
++KT512 inline float row1(const uint8_t* b_row, const uint16_t* a2, int pairs, __m512i lut, const SV& sv, int pfs) {
++  __m512 t0 = _mm512_setzero_ps(), t1 = _mm512_setzero_ps();
++  int p = 0;
++  for (; p + 1 < pairs; p += 2) {
++    if (pfs > 0) _mm_prefetch((const char*)b_row + 32 * p + pfs, _MM_HINT_T0);
++    __m512i wl, wh;
++    decode_pair(b_row + 32 * p, lut, wl, wh);
++    K512_STEP(t0, _mm512_loadu_si512(a2 + 64 * p), _mm512_loadu_si512(a2 + 64 * p + 32), wl, wh, sv(p));
++    decode_pair(b_row + 32 * (p + 1), lut, wl, wh);
++    K512_STEP(t1, _mm512_loadu_si512(a2 + 64 * (p + 1)), _mm512_loadu_si512(a2 + 64 * (p + 1) + 32), wl, wh,
++              sv(p + 1));
++  }
++  if (p < pairs) {
++    __m512i wl, wh;
++    decode_pair(b_row + 32 * p, lut, wl, wh);
++    K512_STEP(t0, _mm512_loadu_si512(a2 + 64 * p), _mm512_loadu_si512(a2 + 64 * p + 32), wl, wh, sv(p));
++  }
++  return hsum16(t0, t1);
++}
++
++template <class SVF>
++KT512 inline float row1_folded(const uint8_t* b_row, const uint16_t* a2, int pairs, __m512i himask, const SVF& svf,
++                              int pfs) {
++  __m512 t0 = _mm512_setzero_ps(), t1 = _mm512_setzero_ps();
++  int p = 0;
++  for (; p + 1 < pairs; p += 2) {
++    if (pfs > 0) _mm_prefetch((const char*)b_row + 32 * p + pfs, _MM_HINT_T0);
++    __m512i wl, wh;
++    decode_pair_sw(b_row + 32 * p, svf(p), himask, wl, wh);
++    K512_STEP_FOLD(t0, _mm512_loadu_si512(a2 + 64 * p), _mm512_loadu_si512(a2 + 64 * p + 32), wl, wh);
++    decode_pair_sw(b_row + 32 * (p + 1), svf(p + 1), himask, wl, wh);
++    K512_STEP_FOLD(t1, _mm512_loadu_si512(a2 + 64 * (p + 1)), _mm512_loadu_si512(a2 + 64 * (p + 1) + 32), wl, wh);
++  }
++  if (p < pairs) {
++    __m512i wl, wh;
++    decode_pair_sw(b_row + 32 * p, svf(p), himask, wl, wh);
++    K512_STEP_FOLD(t0, _mm512_loadu_si512(a2 + 64 * p), _mm512_loadu_si512(a2 + 64 * p + 32), wl, wh);
++  }
++  return hsum16(t0, t1);
++}
++
++// Software prefetch distance in bytes. 4 KiB keeps enough weight lines in flight for the
++// streamed rows; the live KT_MXFP4_DEC_PFS=1024 was tuned for the AVX2 loop.
++static constexpr int kPrefetchBytes = 4096;
++
++struct Params {
++  const uint8_t* b;
++  size_t row_bytes;
++  int n_start, n_end;
++  const uint16_t* a2;
++  int m, k;
++  const uint8_t* code;
++  const float* lut;
++  const uint8_t* code2;
++  size_t code2_row;
++  const float* lut2;
++  const float* d;
++  int group_count;
++  float* c;
++  int n;
++  int pfs;
++  bool e8m0 = false;
++};
++
++// Column-outer small-M kernel for the scale-vector path (code / fp32 scales): each column
++// walks its weight row sequentially; activations stay in L1/L2 instead of being parked.
++template <int NR, class SRC>
++KT512 inline void rows_k512_col(const uint8_t* b_base, size_t row_bytes, int n_start, int n_end, const uint16_t* a2,
++                              int k, float* c, int n, __m512i lut, const SRC& src) {
++  const int pairs = k / 64;
++  const int pfs = kPrefetchBytes;
++  for (int ni = n_start; ni < n_end; ni++) {
++    const uint8_t* b_row = b_base + (size_t)ni * row_bytes;
++    if (ni + 2 < n_end) src.prefetch(ni + 2);
++    __m512 t0[NR], t1[NR];
++#pragma GCC unroll 8
++    for (int r = 0; r < NR; r++) {
++      t0[r] = _mm512_setzero_ps();
++      t1[r] = _mm512_setzero_ps();
++    }
++    const auto sv = src(ni);
++    int pp = 0;
++    for (; pp + 1 < pairs; pp += 2) {
++      if (pfs > 0) _mm_prefetch((const char*)b_row + 32 * pp + pfs, _MM_HINT_T0);
++      __m512i wl, wh;
++      decode_pair(b_row + 32 * pp, lut, wl, wh);
++      const __m512 svp0 = sv(pp);
++      const size_t off0 = (size_t)pp * 64;
++#pragma GCC unroll 8
++      for (int r = 0; r < NR; r++) {
++        const uint16_t* ap = a2 + (size_t)r * k + off0;
++        K512_STEP(t0[r], _mm512_loadu_si512(ap), _mm512_loadu_si512(ap + 32), wl, wh, svp0);
++      }
++      decode_pair(b_row + 32 * (pp + 1), lut, wl, wh);
++      const __m512 svp1 = sv(pp + 1);
++      const size_t off1 = (size_t)(pp + 1) * 64;
++#pragma GCC unroll 8
++      for (int r = 0; r < NR; r++) {
++        const uint16_t* ap = a2 + (size_t)r * k + off1;
++        K512_STEP(t1[r], _mm512_loadu_si512(ap), _mm512_loadu_si512(ap + 32), wl, wh, svp1);
++      }
++    }
++    if (pp < pairs) {
++      __m512i wl, wh;
++      decode_pair(b_row + 32 * pp, lut, wl, wh);
++      const __m512 svp0 = sv(pp);
++      const size_t off0 = (size_t)pp * 64;
++#pragma GCC unroll 8
++      for (int r = 0; r < NR; r++) {
++        const uint16_t* ap = a2 + (size_t)r * k + off0;
++        K512_STEP(t0[r], _mm512_loadu_si512(ap), _mm512_loadu_si512(ap + 32), wl, wh, svp0);
++      }
++    }
++#pragma GCC unroll 8
++    for (int r = 0; r < NR; r++) c[(size_t)r * n + ni] = hsum16(t0[r], t1[r]);
++  }
++}
++
++// Column-outer small-M kernel: each column walks its whole weight row sequentially, with
++// activations for the NR rows held in L1/L2 rather than parked between k blocks.
++// Two columns at a time: the NR rows' activation loads are shared by both weight
++// rows, halving the activation re-reads per task. Used for NR <= 4 (2 * NR * 2
++// accumulators fit in the zmm file).
++template <int NR, class SRC>
++KT512 inline void rows_k512_col2(const uint8_t* b_base, size_t row_bytes, int n_start, int n_end,
++                                const uint16_t* a2, int k, float* c, int n, __m512i lut, const SRC& src) {
++  const int pairs = k / 64;
++  const int pfs = kPrefetchBytes;
++  for (int ni = n_start; ni + 1 < n_end; ni += 2) {
++    if (ni + 4 < n_end) {
++      src.prefetch(ni + 4);
++      src.prefetch(ni + 5);
++    }
++    const uint8_t* br0 = b_base + (size_t)ni * row_bytes;
++    const uint8_t* br1 = br0 + row_bytes;
++    __m512 t0[NR][2], t1[NR][2];
++#pragma GCC unroll 4
++    for (int r = 0; r < NR; r++)
++      for (int c2 = 0; c2 < 2; c2++) {
++        t0[r][c2] = _mm512_setzero_ps();
++        t1[r][c2] = _mm512_setzero_ps();
++      }
++    const auto sv0 = src(ni);
++    const auto sv1 = src(ni + 1);
++    int pp = 0;
++    for (; pp + 1 < pairs; pp += 2) {
++      if (pfs > 0) {
++        _mm_prefetch((const char*)br0 + 32 * pp + pfs, _MM_HINT_T0);
++        _mm_prefetch((const char*)br1 + 32 * pp + pfs, _MM_HINT_T0);
++      }
++      __m512i wl0, wh0, wl1, wh1;
++      decode_pair(br0 + 32 * pp, lut, wl0, wh0);
++      decode_pair(br1 + 32 * pp, lut, wl1, wh1);
++      const __m512 s00 = sv0(pp), s01 = sv1(pp);
++      const size_t off0 = (size_t)pp * 64;
++#pragma GCC unroll 4
++      for (int r = 0; r < NR; r++) {
++        const uint16_t* ap = a2 + (size_t)r * k + off0;
++        const __m512i alo = _mm512_loadu_si512(ap), ahi = _mm512_loadu_si512(ap + 32);
++        K512_STEP(t0[r][0], alo, ahi, wl0, wh0, s00);
++        K512_STEP(t0[r][1], alo, ahi, wl1, wh1, s01);
++      }
++      decode_pair(br0 + 32 * (pp + 1), lut, wl0, wh0);
++      decode_pair(br1 + 32 * (pp + 1), lut, wl1, wh1);
++      const __m512 s10 = sv0(pp + 1), s11 = sv1(pp + 1);
++      const size_t off1 = (size_t)(pp + 1) * 64;
++#pragma GCC unroll 4
++      for (int r = 0; r < NR; r++) {
++        const uint16_t* ap = a2 + (size_t)r * k + off1;
++        const __m512i alo = _mm512_loadu_si512(ap), ahi = _mm512_loadu_si512(ap + 32);
++        K512_STEP(t1[r][0], alo, ahi, wl0, wh0, s10);
++        K512_STEP(t1[r][1], alo, ahi, wl1, wh1, s11);
++      }
++    }
++    if (pp < pairs) {
++      __m512i wl0, wh0, wl1, wh1;
++      decode_pair(br0 + 32 * pp, lut, wl0, wh0);
++      decode_pair(br1 + 32 * pp, lut, wl1, wh1);
++      const __m512 s00 = sv0(pp), s01 = sv1(pp);
++      const size_t off0 = (size_t)pp * 64;
++#pragma GCC unroll 4
++      for (int r = 0; r < NR; r++) {
++        const uint16_t* ap = a2 + (size_t)r * k + off0;
++        const __m512i alo = _mm512_loadu_si512(ap), ahi = _mm512_loadu_si512(ap + 32);
++        K512_STEP(t0[r][0], alo, ahi, wl0, wh0, s00);
++        K512_STEP(t0[r][1], alo, ahi, wl1, wh1, s01);
++      }
++    }
++#pragma GCC unroll 4
++    for (int r = 0; r < NR; r++) {
++      c[(size_t)r * n + ni] = hsum16(t0[r][0], t1[r][0]);
++      c[(size_t)r * n + ni + 1] = hsum16(t0[r][1], t1[r][1]);
++    }
++  }
++  if ((n_end - n_start) & 1) {
++    const int ni = n_end - 1;
++    rows_k512_col<NR>(b_base, row_bytes, ni, n_end, a2, k, c, n, lut, src);
++  }
++}
++
++template <int NR, class SRC>
++KT512 inline void rows_k512_folded_col(const uint8_t* b_base, size_t row_bytes, int n_start, int n_end,
++                                     const uint16_t* a2, int k, float* c, int n, __m512i himask, const SRC& src) {
++  const int pairs = k / 64;
++  const int pfs = kPrefetchBytes;
++  for (int ni = n_start; ni < n_end; ni++) {
++    const uint8_t* b_row = b_base + (size_t)ni * row_bytes;
++    if (ni + 2 < n_end) src.prefetch(ni + 2);
++    __m512 t0[NR], t1[NR];
++#pragma GCC unroll 8
++    for (int r = 0; r < NR; r++) {
++      t0[r] = _mm512_setzero_ps();
++      t1[r] = _mm512_setzero_ps();
++    }
++    const auto sv = src(ni);
++    int pp = 0;
++    for (; pp + 1 < pairs; pp += 2) {
++      if (pfs > 0) _mm_prefetch((const char*)b_row + 32 * pp + pfs, _MM_HINT_T0);
++      __m512i wl, wh;
++      decode_pair_sw(b_row + 32 * pp, sv(pp), himask, wl, wh);
++      const size_t off0 = (size_t)pp * 64;
++#pragma GCC unroll 8
++      for (int r = 0; r < NR; r++) {
++        const uint16_t* ap = a2 + (size_t)r * k + off0;
++        K512_STEP_FOLD(t0[r], _mm512_loadu_si512(ap), _mm512_loadu_si512(ap + 32), wl, wh);
++      }
++      decode_pair_sw(b_row + 32 * (pp + 1), sv(pp + 1), himask, wl, wh);
++      const size_t off1 = (size_t)(pp + 1) * 64;
++#pragma GCC unroll 8
++      for (int r = 0; r < NR; r++) {
++        const uint16_t* ap = a2 + (size_t)r * k + off1;
++        K512_STEP_FOLD(t1[r], _mm512_loadu_si512(ap), _mm512_loadu_si512(ap + 32), wl, wh);
++      }
++    }
++    if (pp < pairs) {
++      __m512i wl, wh;
++      decode_pair_sw(b_row + 32 * pp, sv(pp), himask, wl, wh);
++      const size_t off0 = (size_t)pp * 64;
++#pragma GCC unroll 8
++      for (int r = 0; r < NR; r++) {
++        const uint16_t* ap = a2 + (size_t)r * k + off0;
++        K512_STEP_FOLD(t0[r], _mm512_loadu_si512(ap), _mm512_loadu_si512(ap + 32), wl, wh);
++      }
++    }
++#pragma GCC unroll 8
++    for (int r = 0; r < NR; r++) c[(size_t)r * n + ni] = hsum16(t0[r], t1[r]);
++  }
++}
++
++template <int NR, class SRC>
++KT512 inline void rows_k512_folded_col2(const uint8_t* b_base, size_t row_bytes, int n_start, int n_end,
++                                       const uint16_t* a2, int k, float* c, int n, __m512i himask,
++                                       const SRC& src) {
++  const int pairs = k / 64;
++  const int pfs = kPrefetchBytes;
++  for (int ni = n_start; ni + 1 < n_end; ni += 2) {
++    if (ni + 4 < n_end) {
++      src.prefetch(ni + 4);
++      src.prefetch(ni + 5);
++    }
++    const uint8_t* br0 = b_base + (size_t)ni * row_bytes;
++    const uint8_t* br1 = br0 + row_bytes;
++    __m512 t0[NR][2], t1[NR][2];
++#pragma GCC unroll 4
++    for (int r = 0; r < NR; r++)
++      for (int c2 = 0; c2 < 2; c2++) {
++        t0[r][c2] = _mm512_setzero_ps();
++        t1[r][c2] = _mm512_setzero_ps();
++      }
++    const auto sv0 = src(ni);
++    const auto sv1 = src(ni + 1);
++    int pp = 0;
++    for (; pp + 1 < pairs; pp += 2) {
++      if (pfs > 0) {
++        _mm_prefetch((const char*)br0 + 32 * pp + pfs, _MM_HINT_T0);
++        _mm_prefetch((const char*)br1 + 32 * pp + pfs, _MM_HINT_T0);
++      }
++      __m512i wl0, wh0, wl1, wh1;
++      decode_pair_sw(br0 + 32 * pp, sv0(pp), himask, wl0, wh0);
++      decode_pair_sw(br1 + 32 * pp, sv1(pp), himask, wl1, wh1);
++      const size_t off0 = (size_t)pp * 64;
++#pragma GCC unroll 4
++      for (int r = 0; r < NR; r++) {
++        const uint16_t* ap = a2 + (size_t)r * k + off0;
++        const __m512i alo = _mm512_loadu_si512(ap), ahi = _mm512_loadu_si512(ap + 32);
++        K512_STEP_FOLD(t0[r][0], alo, ahi, wl0, wh0);
++        K512_STEP_FOLD(t0[r][1], alo, ahi, wl1, wh1);
++      }
++      decode_pair_sw(br0 + 32 * (pp + 1), sv0(pp + 1), himask, wl0, wh0);
++      decode_pair_sw(br1 + 32 * (pp + 1), sv1(pp + 1), himask, wl1, wh1);
++      const size_t off1 = (size_t)(pp + 1) * 64;
++#pragma GCC unroll 4
++      for (int r = 0; r < NR; r++) {
++        const uint16_t* ap = a2 + (size_t)r * k + off1;
++        const __m512i alo = _mm512_loadu_si512(ap), ahi = _mm512_loadu_si512(ap + 32);
++        K512_STEP_FOLD(t1[r][0], alo, ahi, wl0, wh0);
++        K512_STEP_FOLD(t1[r][1], alo, ahi, wl1, wh1);
++      }
++    }
++    if (pp < pairs) {
++      __m512i wl0, wh0, wl1, wh1;
++      decode_pair_sw(br0 + 32 * pp, sv0(pp), himask, wl0, wh0);
++      decode_pair_sw(br1 + 32 * pp, sv1(pp), himask, wl1, wh1);
++      const size_t off0 = (size_t)pp * 64;
++#pragma GCC unroll 4
++      for (int r = 0; r < NR; r++) {
++        const uint16_t* ap = a2 + (size_t)r * k + off0;
++        const __m512i alo = _mm512_loadu_si512(ap), ahi = _mm512_loadu_si512(ap + 32);
++        K512_STEP_FOLD(t0[r][0], alo, ahi, wl0, wh0);
++        K512_STEP_FOLD(t0[r][1], alo, ahi, wl1, wh1);
++      }
++    }
++#pragma GCC unroll 4
++    for (int r = 0; r < NR; r++) {
++      c[(size_t)r * n + ni] = hsum16(t0[r][0], t1[r][0]);
++      c[(size_t)r * n + ni + 1] = hsum16(t0[r][1], t1[r][1]);
++    }
++  }
++  if ((n_end - n_start) & 1) {
++    const int ni = n_end - 1;
++    rows_k512_folded_col<NR>(b_base, row_bytes, ni, n_end, a2, k, c, n, himask, src);
++  }
++}
++
++template <class SRC>
++KT512 inline void run_mode_folded(const SRC& src, const Params& p, __m512i himask) {
++  const int pairs = p.k / 64;
++  if (p.m == 1) {
++    for (int ni = p.n_start; ni < p.n_end; ni++) {
++      if (ni + 2 < p.n_end) src.prefetch(ni + 2);
++      const auto sv = src(ni);
++      p.c[ni] = row1_folded(p.b + (size_t)ni * p.row_bytes, p.a2, pairs, himask, sv, p.pfs);
++    }
++    return;
++  }
++  for (int r0 = 0; r0 < p.m; r0 += 8) {
++    const int nr = std::min(8, p.m - r0);
++    const uint16_t* a2 = p.a2 + (size_t)r0 * p.k;
++    float* c = p.c + (size_t)r0 * p.n;
++    switch (nr) {
++      case 1: rows_k512_folded_col2<1>(p.b, p.row_bytes, p.n_start, p.n_end, a2, p.k, c, p.n, himask, src); break;
++      case 2: rows_k512_folded_col2<2>(p.b, p.row_bytes, p.n_start, p.n_end, a2, p.k, c, p.n, himask, src); break;
++      case 3: rows_k512_folded_col2<3>(p.b, p.row_bytes, p.n_start, p.n_end, a2, p.k, c, p.n, himask, src); break;
++      case 4: rows_k512_folded_col2<4>(p.b, p.row_bytes, p.n_start, p.n_end, a2, p.k, c, p.n, himask, src); break;
++      case 5: rows_k512_folded_col<5>(p.b, p.row_bytes, p.n_start, p.n_end, a2, p.k, c, p.n, himask, src); break;
++      case 6: rows_k512_folded_col<6>(p.b, p.row_bytes, p.n_start, p.n_end, a2, p.k, c, p.n, himask, src); break;
++      case 7: rows_k512_folded_col<7>(p.b, p.row_bytes, p.n_start, p.n_end, a2, p.k, c, p.n, himask, src); break;
++      default: rows_k512_folded_col<8>(p.b, p.row_bytes, p.n_start, p.n_end, a2, p.k, c, p.n, himask, src); break;
++    }
++  }
++}
++
++
++template <class SRC>
++KT512 inline void run_mode(const SRC& src, const Params& p, __m512i lutv);
++
++// Folded per-column scale path for the one-byte E8M0 code source. A column whose codes
++// are outside the exact range uses the scale-vector kernels for that column only.
++KT512 inline void run_mode_folded_code(const Params& p, const CodeT& tab, __m512i himask, __m512i lutv) {
++  const int pairs = p.k / 64;
++  const int gc = p.group_count;
++  const int nrows = p.n_end - p.n_start;
++  uint8_t mn = 0, mx = 0;
++  const bool all_safe = codes_stats(p.code + (size_t)p.n_start * gc, nrows, gc, mn, mx);
++  const SrcCodeLut src{p.code, gc, &tab};
++  const SrcCode gsrc{p.code, p.lut, gc};
++  if (p.m == 1) {
++    if (all_safe) {
++      for (int ni = p.n_start; ni < p.n_end; ni++) {
++        if (ni + 2 < p.n_end) src.prefetch(ni + 2);
++        const auto sv = src(ni);
++        p.c[ni] = row1_folded(p.b + (size_t)ni * p.row_bytes, p.a2, pairs, himask, sv, p.pfs);
++      }
++    } else {
++      for (int ni = p.n_start; ni < p.n_end; ni++) {
++        if (codes_safe(p.code + (size_t)ni * gc, gc)) {
++          if (ni + 2 < p.n_end) src.prefetch(ni + 2);
++          const auto sv = src(ni);
++          p.c[ni] = row1_folded(p.b + (size_t)ni * p.row_bytes, p.a2, pairs, himask, sv, p.pfs);
++        } else {
++          const auto sv = gsrc(ni);
++          p.c[ni] = row1(p.b + (size_t)ni * p.row_bytes, p.a2, pairs, lutv, sv, p.pfs);
++        }
++      }
++    }
++    return;
++  }
++  for (int r0 = 0; r0 < p.m; r0 += 8) {
++    const int nr = std::min(8, p.m - r0);
++    const uint16_t* a2 = p.a2 + (size_t)r0 * p.k;
++    float* c = p.c + (size_t)r0 * p.n;
++    if (all_safe) {
++      if (nr <= 4) {
++        switch (nr) {
++          case 1: rows_k512_folded_col2<1>(p.b, p.row_bytes, p.n_start, p.n_end, a2, p.k, c, p.n, himask, src); break;
++          case 2: rows_k512_folded_col2<2>(p.b, p.row_bytes, p.n_start, p.n_end, a2, p.k, c, p.n, himask, src); break;
++          case 3: rows_k512_folded_col2<3>(p.b, p.row_bytes, p.n_start, p.n_end, a2, p.k, c, p.n, himask, src); break;
++          default: rows_k512_folded_col2<4>(p.b, p.row_bytes, p.n_start, p.n_end, a2, p.k, c, p.n, himask, src); break;
++        }
++      } else {
++        switch (nr) {
++          case 5: rows_k512_folded_col<5>(p.b, p.row_bytes, p.n_start, p.n_end, a2, p.k, c, p.n, himask, src); break;
++          case 6: rows_k512_folded_col<6>(p.b, p.row_bytes, p.n_start, p.n_end, a2, p.k, c, p.n, himask, src); break;
++          case 7: rows_k512_folded_col<7>(p.b, p.row_bytes, p.n_start, p.n_end, a2, p.k, c, p.n, himask, src); break;
++          default: rows_k512_folded_col<8>(p.b, p.row_bytes, p.n_start, p.n_end, a2, p.k, c, p.n, himask, src); break;
++        }
++      }
++      continue;
++    }
++    for (int ni = p.n_start; ni < p.n_end; ni++) {
++      const bool safe = codes_safe(p.code + (size_t)ni * gc, gc);
++#define K512_ONE_COL(NR)                                                                                  \
++  if (safe)                                                                                               \
++    rows_k512_folded_col<NR>(p.b, p.row_bytes, ni, ni + 1, a2, p.k, c, p.n, himask, src);                  \
++  else                                                                                                    \
++    rows_k512_col<NR>(p.b, p.row_bytes, ni, ni + 1, a2, p.k, c, p.n, lutv, gsrc);
++      switch (nr) {
++        case 1: K512_ONE_COL(1); break;
++        case 2: K512_ONE_COL(2); break;
++        case 3: K512_ONE_COL(3); break;
++        case 4: K512_ONE_COL(4); break;
++        case 5: K512_ONE_COL(5); break;
++        case 6: K512_ONE_COL(6); break;
++        case 7: K512_ONE_COL(7); break;
++        default: K512_ONE_COL(8); break;
++      }
++#undef K512_ONE_COL
++    }
++  }
++}
++
++template <class SRC>
++KT512 inline void run_mode(const SRC& src, const Params& p, __m512i lutv) {
++  const int pairs = p.k / 64;
++  if (p.m == 1) {
++    for (int ni = p.n_start; ni < p.n_end; ni++) {
++      if (ni + 2 < p.n_end) src.prefetch(ni + 2);
++      const auto sv = src(ni);
++      p.c[ni] = row1(p.b + (size_t)ni * p.row_bytes, p.a2, pairs, lutv, sv, p.pfs);
++    }
++    return;
++  }
++  for (int r0 = 0; r0 < p.m; r0 += 8) {
++    const int nr = std::min(8, p.m - r0);
++    const uint16_t* a2 = p.a2 + (size_t)r0 * p.k;
++    float* c = p.c + (size_t)r0 * p.n;
++    switch (nr) {
++      case 1: rows_k512_col2<1>(p.b, p.row_bytes, p.n_start, p.n_end, a2, p.k, c, p.n, lutv, src); break;
++      case 2: rows_k512_col2<2>(p.b, p.row_bytes, p.n_start, p.n_end, a2, p.k, c, p.n, lutv, src); break;
++      case 3: rows_k512_col2<3>(p.b, p.row_bytes, p.n_start, p.n_end, a2, p.k, c, p.n, lutv, src); break;
++      case 4: rows_k512_col2<4>(p.b, p.row_bytes, p.n_start, p.n_end, a2, p.k, c, p.n, lutv, src); break;
++      case 5: rows_k512_col<5>(p.b, p.row_bytes, p.n_start, p.n_end, a2, p.k, c, p.n, lutv, src); break;
++      case 6: rows_k512_col<6>(p.b, p.row_bytes, p.n_start, p.n_end, a2, p.k, c, p.n, lutv, src); break;
++      case 7: rows_k512_col<7>(p.b, p.row_bytes, p.n_start, p.n_end, a2, p.k, c, p.n, lutv, src); break;
++      default: rows_k512_col<8>(p.b, p.row_bytes, p.n_start, p.n_end, a2, p.k, c, p.n, lutv, src); break;
++    }
++  }
++}
++
++struct Sv2Slot {
++  uint32_t key[4] = {0, 0, 0, 0};
++  bool valid = false;
++  bool safe = false;
++  Sw2 sw;
++  Sv2 sv;
++};
++
++inline Sv2Slot* sv2_slots() {
++  static thread_local Sv2Slot v[4];
++  return v;
++}
++
++KT512 inline void gemm(const Params& p) {
++  const __m512i lutv = _mm512_load_si512((const void*)kE2M1Bf16);
++  if (p.code2 != nullptr) {
++    uint32_t k[4];
++    std::memcpy(k, p.lut2, 16);
++    const unsigned h = (k[0] ^ (k[1] * 0x9e3779b9u) ^ (k[2] * 0x85ebca6bu) ^ (k[3] * 0xc2b2ae35u)) & 3u;
++    Sv2Slot& slot = sv2_slots()[h];
++    if (!slot.valid || std::memcmp(slot.key, k, 16) != 0) {
++      slot.safe = make_sw2(p.lut2, slot.sw);
++      if (!slot.safe) make_sv2(p.lut2, slot.sv);
++      std::memcpy(slot.key, k, 16);
++      slot.valid = true;
++    }
++    if (slot.safe) {
++      const __m512i himask = _mm512_maskz_set1_epi16((__mmask32)0xFFFF0000u, 0x0010);
++      run_mode_folded(SrcCode2Lut{p.code2, p.code2_row, &slot.sw}, p, himask);
++      return;
++    }
++    run_mode(SrcCode2{p.code2, p.code2_row, &slot.sv}, p, lutv);
++  } else if (p.code != nullptr) {
++    if (p.e8m0) {
++      alignas(64) static thread_local CodeT tab;
++      static thread_local bool built = false;
++      if (!built) {
++        make_code_table(tab);
++        built = true;
++      }
++      const __m512i himask = _mm512_maskz_set1_epi16((__mmask32)0xFFFF0000u, 0x0010);
++      run_mode_folded_code(p, tab, himask, lutv);
++    } else {
++      run_mode(SrcCode{p.code, p.lut, p.group_count}, p, lutv);
++    }
++  } else {
++    run_mode(SrcD{p.d, p.group_count}, p, lutv);
++  }
++}
++
++}  // namespace avx2::k512
++
++#undef K512_STEP_FOLD
++#undef K512_STEP
++#undef KT512
++
++#endif  // CPUINFER_OPERATOR_AVX2_MXFP4_AVX512_H
+diff --git a/kt-kernel/operators/avx2/mxfp4-moe.hpp b/kt-kernel/operators/avx2/mxfp4-moe.hpp
+index 9c113f7..9cdd2a7 100644
+--- a/kt-kernel/operators/avx2/mxfp4-moe.hpp
++++ b/kt-kernel/operators/avx2/mxfp4-moe.hpp
+@@ -77,6 +77,7 @@ static inline bool kt_scale_codes_load_all() {
+ #include "avx2_bf16_utils.hpp"
+ #include "moe_base.hpp"
+ #include "mxfp4-expert-cache.hpp"
++#include "mxfp4-avx512.hpp"  // kt-mxfp4-avx512: AVX-512 BF16 twin of the decode loops
+ 
+ 
+ // kt-kernel-nvfp4-cpu-a4.py: flashinfer's NVFP4 activation quantize, on the CPU
+@@ -807,6 +808,41 @@ static void gemm_mxfp4(int m, int n, int k, GemmKernelAVX2MXFP4::BufferA& a, Gem
+   // path to bound the per-thread FP32 staging buffer.
+   // --------------------------------------------------------------------------
+   if (group_size == 32 && (k % 32) == 0 && (a.perm != nullptr || (size_t)m * (size_t)k <= (size_t)(4 << 20))) {
++    // kt-mxfp4-avx512: AVX-512 BF16 twin of these decode loops (mxfp4-avx512.hpp).
++    if (k512::enabled() && (k % 64) == 0 && m >= 1 && m <= k512::kMaxRows && n_end > n_start &&
++        (b.code2 != nullptr || b.code != nullptr || b.d != nullptr)) {
++      static thread_local std::vector<uint16_t> a2_storage;
++      static thread_local uint64_t a2_tag = 0;
++      const size_t a2_need = (size_t)m * k;
++      const bool a2_reuse = a.perm_tag != 0 && a2_tag == a.perm_tag && a2_storage.size() >= a2_need;
++      if (!a2_reuse) {
++        if (a2_storage.size() < a2_need) a2_storage.resize(a2_need);
++        k512::split_rows(a.data, (int)a.k, m, k, a2_storage.data());
++        a2_tag = a.perm_tag;
++      }
++      if (b.code != nullptr && kt_scale_codes_verify()) b.verify_scale_codes();
++      k512::Params p;
++      p.b = b.b;
++      p.row_bytes = row_bytes;
++      p.n_start = n_start;
++      p.n_end = n_end;
++      p.a2 = a2_storage.data();
++      p.m = m;
++      p.k = k;
++      p.code = b.code;
++      p.lut = b.lut;
++      p.code2 = b.code2;
++      p.code2_row = b.code2_row;
++      p.lut2 = b.lut2;
++      p.d = b.d;
++      p.group_count = group_count;
++      p.c = c.data;
++      p.n = n;
++      p.pfs = k512::kPrefetchBytes;
++      p.e8m0 = (b.d == nullptr && b.code != nullptr && b.code == b.d_u8);
++      k512::gemm(p);
++      return;
++    }
+     // Decode emission order within each 32-value group (see w0..w3 below).
+     const int* kPerm = GemmKernelAVX2MXFP4::kGroupPerm;
+     static thread_local std::vector<float> a_perm_storage;

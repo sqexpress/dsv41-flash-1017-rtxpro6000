@@ -2,6 +2,7 @@
 
 This fork runs [deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) on one machine that meets its requirement: **512 GB of RAM and one NVIDIA RTX PRO 6000 Blackwell Workstation Edition (96 GB)**, with a 32-core Xeon 6.
 The upstream recipe also runs on other SM120 cards (RTX 50) from 16 GB to 96 GB; the measurements of two RTX 5070 Ti 16 GB cards are kept below for comparison.
+[DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) (2026-12-14: new weights, the same architecture, tokenizer and prompt format) runs on it with no change, `MODEL=<1214 dir> ./serve.sh`, at 1017's speed ([1214](#deepseek-v41-flash-1214)).
 
 - The 384 routed experts a layer run on the CPU in the checkpoint's MXFP4, through [KTransformers](https://github.com/kvcache-ai/ktransformers)' kt-kernel.
 - Attention, the hottest experts and the prefill run on the GPUs, through [SGLang](https://github.com/sgl-project/sglang).
@@ -11,17 +12,18 @@ The upstream recipe also runs on other SM120 cards (RTX 50) from 16 GB to 96 GB;
 
 ## What is in here
 
-SGLang is the public commit `a9a27e92` plus eight patches.
+SGLang is the public commit `a9a27e92` plus nine patches.
 Six of them change the model's own files: `deepseek_v4.py`, its attention kernels and its KV pool.
 The seventh, `07-tool-name-sanitize`, changes the OpenAI serving adapter.
 The eighth, `08-mm-token-scoped-kv-cache`, changes how the scheduler files prompts with images in the prefix cache.
-They are the two exceptions to that rule ([docs/patches.md](docs/patches.md)).
+The ninth, `09-anthropic-output-format-not-strict`, changes the Anthropic messages adapter.
+They are the three exceptions to that rule ([docs/patches.md](docs/patches.md)).
 Nothing else in SGLang is patched.
 Everything else that the launch needs comes from Yuzuri's hooks at startup and one patch of `patches/yuzuri/`.
 
 | piece | where it comes from |
 |---|---|
-| SGLang | main at `a9a27e92`, with `patches/sglang-v41/` (seven patches) |
+| SGLang | main at `a9a27e92`, with `patches/sglang-v41/` (nine patches) |
 | kt-kernel | KTransformers `ca198c5`, with `patches/kt-*.patch` |
 | Yuzuri | a pinned commit of [05yuki/yuzuri](https://github.com/05yuki/yuzuri), fetched by `setup.sh` with `patches/yuzuri/` |
 | engram row store | `engram-adapter/`, built by `setup.sh` |
@@ -183,6 +185,26 @@ The report of the run is [reports/2026-12-01-rtx-pro-6000.md](reports/2026-12-01
 - The KV pool is as long as the context whatever the card, so what a 96 GB card has over that is free pages, and free pages are what hot experts are lent: 4,745 slots against the 893 of two 16 GB cards.
 - The card shows full by design, as the two-card runs did, at 0.87 GiB free at one point; the margin below is what keeps a chunk from asking for the rest of it.
 
+### DeepSeek-V4.1-Flash-1214
+
+The same 96 GB host on 2026-12-14, the same build (`9f0f432`), 1214 and then 1017 in the same hour, with MTP on (`DSV41_MTP=3`) and one request at a time.
+The report is [reports/2026-12-14-rtx-pro-6000-1214.md](reports/2026-12-14-rtx-pro-6000-1214.md).
+
+| | 1214 | 1017 |
+|---|---|---|
+| decode, Japanese prose, median of four prompts | 65.6 tok/s | 63.4 tok/s |
+| decode, the other texts | 57.4 to 86.6 tok/s | 57.6 to 88.6 tok/s |
+| prefill, 35,000 tokens, twice | 2,406 / 2,603 tok/s | 2,335 / 2,570 tok/s |
+| server up after | 183 s | 186 s |
+| NLL, served minus its own reference | −0.0048 | +0.0009 (12-01) |
+| OK probes · tool calls · prefix cache · first token | 12/12 · 4/4 · 12/12 · 10/10 | as in the table above |
+| parallel tool calls, 4 in one turn, Anthropic and OpenAI, plain and streamed | 6 of 6 | 6 of 6 |
+
+- Only the weights changed: config, tokenizer and `inference/` are byte-identical to 1017's, and every tensor keeps its name, dtype and shape.
+- What is per checkpoint (the Engram manifest, Yuzuri's prefill-plan hints) is keyed by the checkpoint directory's name; `serve.sh` makes the manifest when missing.
+- The NLL check needs 1214's own reference: `QUALIFY_REF=tools/nll-ref-1214.json tools/qualify.sh`.
+- Math, JSON and code ran 3 to 11 percent lower on 1214 in one request each at temperature 1.0, within run-to-run noise until repeated.
+
 ### Long prompts
 
 Prompts of random token ids, sent one after another to one server, shortest first.
@@ -198,14 +220,18 @@ No prompt shares a prefix with the one before it.
 ### The replay bug of 2026-12-01
 
 On the 96 GB host, every fresh prompt of about 1,000 tokens or more could start its reply mid-word, in another language, or on another topic.
-SGLang's decoder SWA bounded replay is on by default for supported configurations; on this stack it left the last token's state wrong, because the late layers run over the tail of a streamed prefill rather than over every row.
-SGLang's own help says the replay is not numerically equivalent to full prefill.
-Nothing checked it, and the reason is that the KV was right: the NLL request reads prompt logprobs, which makes SGLang run every row, and the other checks use short prompts or read no text at all.
-`serve.sh` now passes `--no-enable-decoder-swa-bounded-replay`; `DSV41_BOUNDED_REPLAY=1` brings the replay back.
-The path that answers the prompt as sent costs about 35 percent of a long prefill: 16,000 tokens at about 2,480 tok/s against about 3,800 tok/s with the replay, and 35,000 tokens at 2,508 / 2,561 tok/s in the fork's own run.
-Decode is unaffected, and a replay that works with this stack would recover the speed.
+SGLang's decoder SWA bounded replay (its default) runs layers 20-39 over the last 128 rows of each prefill only, and the failures came only with it on, so the fork turned it off on 2026-12-01.
+The replay was not the cause.
+Inside a prefill lend window the 128-row tail's block-FP8 GEMMs went to FlashInfer's b12x kernel, whose cached alpha tensor had been made in the lend's scratch and read 0 after the first window, so attention and the shared expert of every late layer returned zeros ([05yuki/yuzuri#1](https://github.com/05yuki/yuzuri/issues/1)).
+Yuzuri `8fcb8df` fixed it, and the pinned `930785f` includes that commit.
+Nothing caught it, because the KV was right: the NLL request reads prompt logprobs, which makes SGLang run every row, and the other checks use short prompts or read no text at all.
+
+Since 2026-12-18 the replay is on again by default; `DSV41_BOUNDED_REPLAY=0` turns it off, and `DSV41_MXFP8_BACKEND=cudnn` moves those GEMMs off b12x (the issue's workaround).
+On this build, with DeepSeek-V4.1-Flash-1214 (abliterated) served under the gate's launch, the replay passed the first-token check (10/10), the sweep below (36/36), the prefix battery to 130,000 tokens, image turns, tool calls, and a concurrent run: 4 fresh needle prompts of 8K-66K tokens sent together, then 2 fresh 30K prompts arriving during 2 decodes.
+Prefill is 54-59 percent faster with it: 16,000 tokens at 3,571 against 2,320 tok/s, 35,000 tokens at 4,099 against 2,584 tok/s, and a fresh 130,000-token prompt in 22.2 s against 37.7 s.
+Decode is unaffected.
 The check that catches it is now part of `tools/qualify.sh`: `tools/first-token-check.py` asks the same fresh prompt both ways and compares the first tokens, ten pairs to about 35,000 tokens.
-The deployment's own sweep of this failure (chat requests that must come back `OK`, nine prompt lengths, four each) scored 0 of 32 at prompts of 1,000 tokens and longer before the fix, and 36 of 36 across all nine after.
+The deployment's own sweep of this failure (chat requests that must come back `OK`, nine prompt lengths, four each) scored 0 of 32 at prompts of 1,000 tokens and longer on the 12-01 build with the replay on, 36 of 36 across all nine with it off, and 36 of 36 with it on again after the Yuzuri fix.
 What the same host needed beside the replay ships here too: prefill chunks capped at `DSV41_MAX_CHUNK` rows, after one 120,832-row chunk hung the NVIDIA driver; the prefill plan's free-memory margin raised from 128 to 6,144 MiB, after one 78,848-row chunk OOMed the card twice; the UVM HMM switch above; and kt-kernel's AVX2 experts by default.
 
 ### Prefill and the drive
